@@ -1,0 +1,4 @@
+gradio
+pillow
+python-dotenv
+numpy

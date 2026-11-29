@@ -1,0 +1,10 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+weights/
+*.pth
+results.csv
+.claude/
+scripts/__pycache__/
+*.log
