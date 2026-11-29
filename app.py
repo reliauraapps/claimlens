@@ -65,7 +65,14 @@ def demo_examples() -> list[list[str]]:
     return rows
 
 
-def run_checks(image_path, make, colour, plate, claim_date):
+def clear_history():
+    if "reuse" not in MODULES:
+        return "Reuse check not loaded."
+    n = MODULES["reuse"].clear_history()
+    return f"Claim history cleared ({n} photo{'s' if n != 1 else ''} forgotten). Past claims folder kept."
+
+
+def run_checks(image_path, make, colour, plate, claim_date, remember=True):
     if not image_path:
         return "<p>Upload a damage photo first.</p>", "", []
     policy = {"make": make or "", "colour": colour or "", "plate": plate or "",
@@ -75,6 +82,9 @@ def run_checks(image_path, make, colour, plate, claim_date):
     with ThreadPoolExecutor(len(CHECK_NAMES)) as pool:
         results = list(pool.map(lambda n: _safe_run(n, image_path, policy), CHECK_NAMES))
     colour_key, headline = decide(results)
+    # Save this photo to the claim history AFTER checking, so sending it again is caught.
+    if remember and "reuse" in MODULES:
+        MODULES["reuse"].remember(image_path)
     skipped = not_checked(results)
     small_print = (f"<div style='font-size:13px;opacity:.8;margin-top:6px'>Not checked: "
                    f"{', '.join(LABELS.get(n, n) for n in skipped)}</div>") if skipped else ""
@@ -120,7 +130,11 @@ with gr.Blocks(title="ClaimLens: motor claim photo check") as demo:
             colour = gr.Textbox(label="Policy: colour", placeholder="white")
             plate = gr.Textbox(label="Policy: registration plate", placeholder="HR26AB1234")
             claim_date = gr.Textbox(label="Claim date (optional, YYYY-MM-DD)", placeholder="2026-11-29")
+            remember = gr.Checkbox(value=True, label="Add this photo to the claim history after checking")
             go = gr.Button("Check photo", variant="primary")
+            with gr.Row():
+                clear_btn = gr.Button("Clear claim history", size="sm")
+            clear_msg = gr.Markdown()
         with gr.Column(scale=2):
             banner = gr.HTML()
             table = gr.Markdown()
@@ -128,7 +142,8 @@ with gr.Blocks(title="ClaimLens: motor claim photo check") as demo:
     examples = demo_examples()
     if examples:
         gr.Examples(examples, [photo, make, colour, plate, claim_date], label="Demo claims")
-    go.click(run_checks, [photo, make, colour, plate, claim_date], [banner, table, gallery])
+    go.click(run_checks, [photo, make, colour, plate, claim_date, remember], [banner, table, gallery])
+    clear_btn.click(clear_history, None, clear_msg)
 
 if __name__ == "__main__":
     demo.launch()

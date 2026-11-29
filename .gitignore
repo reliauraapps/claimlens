@@ -8,3 +8,4 @@ results.csv
 .claude/
 scripts/__pycache__/
 *.log
+data/claim_history/

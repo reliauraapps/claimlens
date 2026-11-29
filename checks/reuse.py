@@ -5,7 +5,9 @@ pHash survives recompression, resizing and small colour changes; we also hash
 the horizontal flip, since flipping is the cheapest way to disguise a reuse.
 Catches the Gwalior pattern: the same damage photo filed on separate claims.
 """
+import shutil
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import imagehash
@@ -15,6 +17,7 @@ from PIL import Image, ImageOps
 from checks.common import CheckResult, print_result
 
 PAST_CLAIMS_DIR = Path(__file__).resolve().parent.parent / "data" / "past_claims"
+HISTORY_DIR = Path(__file__).resolve().parent.parent / "data" / "claim_history"  # every photo checked in the app
 MAX_DISTANCE = 8          # Hamming distance (of 64 bits) at or below which we call it a match
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 CROPS = (0.0, 0.05, 0.10)  # also index centre crops of each past photo, so a cropped re-upload still matches
@@ -52,18 +55,35 @@ def _hashes(img: Image.Image) -> list[imagehash.ImageHash]:
     return [imagehash.phash(_centre_crop(img, f)) for f in CROPS]
 
 
-def _build_index() -> dict[str, list[imagehash.ImageHash]]:
-    """Hash every past-claim photo once, at import."""
+def _index_folder(folder: Path, label) -> dict:
+    """Hash every image in a folder: {key: (label, path, [hashes])}."""
     index = {}
-    if not PAST_CLAIMS_DIR.exists():
+    if not folder.exists():
         return index
-    for p in sorted(PAST_CLAIMS_DIR.iterdir()):
+    for p in sorted(folder.iterdir()):
         if p.suffix.lower() in IMAGE_EXTS:
             try:
                 with Image.open(p) as img:
-                    index[p.name] = _hashes(img)
+                    index[str(p)] = (label(p), p, _hashes(img))
             except Exception:
                 pass  # skip unreadable files rather than break the check
+    return index
+
+
+def _history_label(p: Path) -> str:
+    # history files are named <YYYYmmdd-HHMMSS>__<original name>
+    stamp = p.name.split("__", 1)[0]
+    try:
+        when = datetime.strptime(stamp, "%Y%m%d-%H%M%S").strftime("%d %b %H:%M")
+    except ValueError:
+        when = "earlier"
+    return f"an earlier claim checked {when}"
+
+
+def _build_index() -> dict:
+    """Past claims (fixed demo folder) plus every photo checked before (claim history)."""
+    index = _index_folder(PAST_CLAIMS_DIR, lambda p: f"past claim {p.name}")
+    index.update(_index_folder(HISTORY_DIR, _history_label))
     return index
 
 
@@ -71,38 +91,70 @@ INDEX = _build_index()
 
 
 def reload_index() -> int:
-    """Re-hash the folder (call after adding past claims while the app runs)."""
+    """Re-hash both folders (call after adding past claims while the app runs)."""
     global INDEX
     INDEX = _build_index()
     return len(INDEX)
 
 
+def remember(image_path: str) -> str:
+    """Add a checked photo to the claim history, so the same photo sent again is caught.
+    Skips photos that already match something (no duplicate entries)."""
+    try:
+        if _closest(image_path)[1] <= MAX_DISTANCE:
+            return "already in history"
+        HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+        src = Path(image_path)
+        dest = HISTORY_DIR / f"{datetime.now():%Y%m%d-%H%M%S}__{src.name}"
+        shutil.copyfile(src, dest)
+        with Image.open(dest) as img:
+            INDEX[str(dest)] = (_history_label(dest), dest, _hashes(img))
+        return "added to claim history"
+    except Exception as e:
+        return f"could not add to history ({e})"
+
+
+def clear_history() -> int:
+    """Forget every checked photo (the fixed past claims stay). Returns how many were removed."""
+    removed = 0
+    if HISTORY_DIR.exists():
+        for p in HISTORY_DIR.iterdir():
+            if p.suffix.lower() in IMAGE_EXTS:
+                p.unlink()
+                removed += 1
+    reload_index()
+    return removed
+
+
+def _closest(image_path: str):
+    """(entry, distance, mirrored) of the nearest indexed photo, over both orientations."""
+    with Image.open(image_path) as img:
+        img = _trim_borders(ImageOps.exif_transpose(img).convert("RGB"))
+        h = imagehash.phash(img)
+        h_flip = imagehash.phash(ImageOps.mirror(img))
+    best, best_dist, flipped = None, 65, False
+    for entry in INDEX.values():
+        for past in entry[2]:
+            for dist, is_flip in ((h - past, False), (h_flip - past, True)):
+                if dist < best_dist:
+                    best, best_dist, flipped = entry, dist, is_flip
+    return best, best_dist, flipped
+
+
 def run(image_path: str, policy: dict) -> CheckResult:
     try:
         if not INDEX:
-            return CheckResult("reuse", "unknown", 0.0, "no past claims indexed in data/past_claims/")
-
-        with Image.open(image_path) as img:
-            img = _trim_borders(ImageOps.exif_transpose(img).convert("RGB"))
-            h = imagehash.phash(img)
-            h_flip = imagehash.phash(ImageOps.mirror(img))
-
-        # Closest past claim over both orientations.
-        best_name, best_dist, flipped = None, 65, False
-        for name, past_hashes in INDEX.items():
-            for past in past_hashes:
-                for dist, is_flip in ((h - past, False), (h_flip - past, True)):
-                    if dist < best_dist:
-                        best_name, best_dist, flipped = name, dist, is_flip
-
+            return CheckResult("reuse", "unknown", 0.0,
+                               "no past claims or claim history to compare with yet")
+        best, best_dist, flipped = _closest(image_path)
         if best_dist <= MAX_DISTANCE:
             how = ", mirrored" if flipped else ""
-            matched = Image.open(PAST_CLAIMS_DIR / best_name).convert("RGB")
+            label, path, _ = best
+            matched = Image.open(path).convert("RGB")
             return CheckResult("reuse", "flag", 1 - best_dist / 64,
-                               f"matches past claim {best_name} (distance {best_dist}{how})",
-                               matched)
+                               f"matches {label} (distance {best_dist}{how})", matched)
         return CheckResult("reuse", "pass", max(0.0, 1 - best_dist / 64) * 0.5,
-                           f"no match in {len(INDEX)} past claims (closest distance {best_dist})")
+                           f"no match in {len(INDEX)} earlier photos (closest distance {best_dist})")
     except Exception as e:
         return CheckResult("reuse", "unknown", 0.0, f"could not run reuse check ({e})")
 
